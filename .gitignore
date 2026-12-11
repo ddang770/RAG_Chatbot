@@ -51,5 +51,9 @@ memory/
 # Local database and environment
 .env.*
 !.env.example
+!frontend/.env.example
 *.dump
 *.sql.gz
+
+# Frontend (Node / Vite)
+node_modules/
