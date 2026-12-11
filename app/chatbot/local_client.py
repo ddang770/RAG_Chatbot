@@ -13,7 +13,12 @@ from openai import OpenAI
 
 from app.config import LOCAL_CHAT_API_KEY, LOCAL_CHAT_ENDPOINT, LOCAL_CHAT_MODEL
 
-_client = OpenAI(base_url=LOCAL_CHAT_ENDPOINT, api_key=LOCAL_CHAT_API_KEY)
+_client = OpenAI(
+    base_url=LOCAL_CHAT_ENDPOINT,
+    api_key=LOCAL_CHAT_API_KEY,
+    timeout=90.0,
+    max_retries=2,
+)
 
 
 def _build_rag_system_prompt(context_chunks: list[dict[str, Any]]) -> str:

@@ -6,7 +6,14 @@ from openai import OpenAI
 
 from app.config import OPENROUTER_API_KEY, OPENROUTER_BASE_URL, OPENROUTER_CHAT_MODEL, OPENROUTER_RPM
 
-_client = OpenAI(base_url=OPENROUTER_BASE_URL, api_key=OPENROUTER_API_KEY)
+# Free-tier models can be slow or temporarily unavailable. Keep a longer
+# network timeout and let the SDK retry transient connection/server failures.
+_client = OpenAI(
+    base_url=OPENROUTER_BASE_URL,
+    api_key=OPENROUTER_API_KEY,
+    timeout=90.0,
+    max_retries=3,
+)
 
 # ── Rate limiting (free-tier friendly) ─────────────────────
 _call_times: deque[float] = deque(maxlen=OPENROUTER_RPM)
@@ -123,4 +130,23 @@ def ask_openrouter_with_history(
         messages=messages,
     )
 
+    return response.choices[0].message.content or ""
+
+
+
+def ask_openrouter_general(query: str) -> str:
+    """General chat fallback when the configured local endpoint is unavailable."""
+    response = _client.chat.completions.create(
+        model=OPENROUTER_CHAT_MODEL,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "You are a helpful, friendly assistant. Answer naturally and "
+                    "honestly. If you do not know, say so."
+                ),
+            },
+            {"role": "user", "content": query},
+        ],
+    )
     return response.choices[0].message.content or ""

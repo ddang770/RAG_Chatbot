@@ -220,3 +220,15 @@ RAG_Chatbot/
 | Word (`.docx`) | python-docx | ✅ — paragraphs + tables |
 | Excel (`.xlsx`, `.xls`) | openpyxl | ✅ — all sheets, row-by-row |
 | PowerPoint (`.pptx`) | python-pptx | ✅ — slides + tables + XML fallback |
+
+## API connection resilience
+
+The chat and embedding clients use bounded retries and longer network timeouts to
+handle temporary upstream failures. RAG generation falls back to the configured
+local chat endpoint when OpenRouter is unavailable. General chat tries OpenRouter
+if the local endpoint cannot be reached.
+
+If requests still fail, check that the services are reachable from the machine
+running the backend, verify the model IDs and endpoint URLs in your local `.env`,
+and check the provider's service status and rate limits. Do not paste API keys
+into logs, issue reports, screenshots, or source control.

@@ -3,7 +3,6 @@ import os
 import re
 import shutil
 import uuid
-import traceback
 from pathlib import Path
 from typing import Any
 
@@ -15,9 +14,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from openai import APIConnectionError, APITimeoutError, APIStatusError, InternalServerError, RateLimitError
 
 from app.chatbot.local_client import chat_general, chat_rag
-from app.chatbot.openrouter_client import ask_openrouter, ask_openrouter_with_history
+from app.chatbot.openrouter_client import ask_openrouter, ask_openrouter_with_history, ask_openrouter_general
 from app.config import CHUNK_OVERLAP, CHUNK_SIZE, SIMILARITY_THRESHOLD, TOP_K
 from app.database.chat_store import (
     add_message,
@@ -65,11 +65,17 @@ app.add_middleware(
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     """Catch unhandled exceptions and return a JSON error instead of a bare 500."""
-    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-    logger.error("Unhandled exception on %s %s:\n%s", request.method, request.url, tb)
+    logger.error(
+        "Unhandled exception on %s %s (%s)",
+        request.method,
+        request.url.path,
+        type(exc).__name__,
+    )
     return JSONResponse(
-        status_code=500,
-        content={"detail": f"{type(exc).__name__}: {exc}"},
+        status_code=503 if isinstance(
+            exc, (APIConnectionError, APITimeoutError, APIStatusError)
+        ) else 500,
+        content={"detail": "The service is temporarily unavailable. Please try again shortly."},
     )
 
 
@@ -193,14 +199,30 @@ def _answer_with_fallback(
             answer = ask_openrouter_with_history(query, results, chat_history)
         else:
             answer = ask_openrouter(query, results)
-    except Exception as e:
-        err_str = str(e)
-        if "429" in err_str or "Rate limit" in err_str or "rate_limit" in err_str:
-            logger.warning("OpenRouter rate-limited, falling back to local RAG model")
+    except (APIConnectionError, APITimeoutError, RateLimitError, InternalServerError) as exc:
+        logger.warning("OpenRouter unavailable (%s); trying local RAG fallback", type(exc).__name__)
+        try:
             answer = chat_rag(query, results)
+        except Exception as fallback_exc:
+            logger.error("Local RAG fallback failed (%s)", type(fallback_exc).__name__)
+            raise RuntimeError(
+                "Both the primary AI service and its fallback are temporarily unavailable."
+            ) from None
+    except APIStatusError as exc:
+        if exc.status_code in (408, 429) or exc.status_code >= 500:
+            logger.warning("OpenRouter returned HTTP %s; trying local RAG fallback", exc.status_code)
+            try:
+                answer = chat_rag(query, results)
+            except Exception as fallback_exc:
+                logger.error("Local RAG fallback failed (%s)", type(fallback_exc).__name__)
+                raise RuntimeError(
+                    "Both the primary AI service and its fallback are temporarily unavailable."
+                ) from None
         else:
-            # Re-raise non-rate-limit errors
-            raise
+            logger.error("OpenRouter rejected request with HTTP %s", exc.status_code)
+            raise RuntimeError(
+                f"AI service rejected the request (HTTP {exc.status_code}). Check model/API configuration."
+            ) from None
 
     answer = to_plain_text(answer)
 
@@ -209,6 +231,21 @@ def _answer_with_fallback(
         for r in results
     ]
     return answer, sources
+
+
+def _general_answer(query: str) -> str:
+    """Use local chat first, then OpenRouter if the local endpoint is offline."""
+    try:
+        return to_plain_text(chat_general(query))
+    except Exception as local_exc:
+        logger.warning("Local general-chat endpoint unavailable (%s)", type(local_exc).__name__)
+        try:
+            return to_plain_text(ask_openrouter_general(query))
+        except Exception as remote_exc:
+            logger.error("General-chat fallbacks unavailable (%s)", type(remote_exc).__name__)
+            raise RuntimeError(
+                "The AI services are temporarily unavailable. Please try again shortly."
+            ) from None
 
 
 # ── Endpoints ────────────────────────────────────────────
@@ -335,7 +372,7 @@ def chat(request: ChatRequest):
 
     if not results:
         # No document results at all → use the general chat model
-        answer = to_plain_text(chat_general(query))
+        answer = _general_answer(query)
         return ChatResponse(answer=answer, sources=[])
 
     # Check if the best-matched chunk is relevant enough
@@ -343,7 +380,7 @@ def chat(request: ChatRequest):
     if max_similarity < SIMILARITY_THRESHOLD and not filter_titles:
         # Retrieved chunks are below the relevance threshold and no document
         # was explicitly named → use general chat
-        answer = to_plain_text(chat_general(query))
+        answer = _general_answer(query)
         return ChatResponse(answer=answer, sources=[])
 
     # Relevant context found → use strict RAG (with OpenRouter fallback)
@@ -421,7 +458,7 @@ def api_send_message(session_id: int, body: SessionMessageRequest):
     if not results or (max((r.get("similarity", 0) for r in results), default=0) < SIMILARITY_THRESHOLD and not filter_titles):
         # No relevant document context → use the general chat model
         # (unless the user explicitly named a document — then use results anyway)
-        answer = to_plain_text(chat_general(query))
+        answer = _general_answer(query)
         sources: list[dict[str, Any]] = []
     else:
         # Build history from previous messages for context

@@ -1,5 +1,6 @@
 import logging
 import time
+import random
 from collections import deque
 
 import httpx
@@ -12,7 +13,8 @@ from app.config import (
 
 logger = logging.getLogger("rag_chatbot.embedder")
 
-_HTTP_TIMEOUT = 60.0
+_HTTP_TIMEOUT = 90.0
+_MAX_RETRIES = 3
 
 # ── Rate limiting (free-tier friendly) ─────────────────────
 # Stay polite — ~30 RPM is safe for free models.
@@ -39,36 +41,52 @@ def _rate_limit():
 
 
 def _call_embeddings(texts: list[str]) -> list[list[float]]:
-    """Raw call to OpenRouter embedding API via httpx."""
-    _rate_limit()
-    with httpx.Client(timeout=_HTTP_TIMEOUT) as client:
-        resp = client.post(
-            f"{OPENROUTER_BASE_URL}/embeddings",
-            headers={
-                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": OPENROUTER_EMBEDDING_MODEL,
-                "input": texts if len(texts) > 1 else texts[0],
-            },
-        )
-        resp.raise_for_status()
-        data = resp.json()
+    """Call OpenRouter embeddings with bounded retries for transient failures."""
+    payload = {
+        "model": OPENROUTER_EMBEDDING_MODEL,
+        "input": texts if len(texts) > 1 else texts[0],
+    }
 
-    # Validate the API response shape before indexing
-    if "data" not in data:
-        error_body = str(data.get("error", data))[:300]
-        logger.error(
-            "OpenRouter embedding response missing 'data' key: %s", error_body
-        )
-        raise RuntimeError(
-            f"Embedding API returned an unexpected response: {error_body}. "
-            "This is often a transient rate-limit or model overload — "
-            "try again in a minute."
-        )
+    for attempt in range(_MAX_RETRIES + 1):
+        _rate_limit()
+        try:
+            with httpx.Client(timeout=httpx.Timeout(_HTTP_TIMEOUT, connect=20.0)) as client:
+                resp = client.post(
+                    f"{OPENROUTER_BASE_URL.rstrip('/')}/embeddings",
+                    headers={
+                        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+            if resp.status_code in (408, 429) or resp.status_code >= 500:
+                resp.raise_for_status()
+            resp.raise_for_status()
+            data = resp.json()
+            break
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
+            if attempt >= _MAX_RETRIES:
+                logger.warning("Embedding API connection failed after %d attempts", _MAX_RETRIES + 1)
+                raise RuntimeError(
+                    "Embedding service is temporarily unreachable. Please try again shortly."
+                ) from None
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if (status not in (408, 429) and status < 500) or attempt >= _MAX_RETRIES:
+                logger.warning("Embedding API returned HTTP %s", status)
+                raise RuntimeError(
+                    f"Embedding service returned HTTP {status}. Please try again later."
+                ) from None
 
-    # Sort by index to maintain order
+        if attempt < _MAX_RETRIES:
+            time.sleep(min(2 ** attempt + random.random(), 8.0))
+    else:
+        raise RuntimeError("Embedding service is temporarily unavailable.")
+
+    if not isinstance(data, dict) or "data" not in data:
+        logger.warning("Embedding API returned an unexpected response structure")
+        raise RuntimeError("Embedding service returned an unexpected response.")
+
     sorted_items = sorted(data["data"], key=lambda x: x["index"])
     return [item["embedding"] for item in sorted_items]
 
