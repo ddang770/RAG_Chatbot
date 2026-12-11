@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    container_name: rag-chatbot-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: rag_chatbot
+      POSTGRES_USER: rag_user
+      POSTGRES_PASSWORD: 123456
+    ports:
+      - "5432:5432"
+    volumes:
+      - rag_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rag_user -d rag_chatbot"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  rag_postgres_data:

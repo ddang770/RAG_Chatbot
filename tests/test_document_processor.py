@@ -174,3 +174,29 @@ class TestExtractPptx:
 
         text = extract_text(str(path), "slides.pptx")
         assert "Hello from python-pptx" in text
+
+
+def test_aethervn_policy_fixture_preserves_all_four_test_answers(tmp_dir: Path):
+    """Regression test: PDF extraction and chunking must retain all four answer facts."""
+    import re
+    import shutil
+
+    from app.ingestion.chunker import chunk_text
+
+    fixture = Path(__file__).parent / "fixtures" / "aethervn_leave_remote_work_policy.pdf"
+    copied = tmp_dir / fixture.name
+    shutil.copyfile(fixture, copied)
+
+    extracted = extract_text(str(copied), copied.name)
+    chunks = chunk_text(extracted, chunk_size=1000, overlap=200)
+    normalized = re.sub(r"\s+", " ", " ".join(chunks)).lower()
+
+    expected_facts = [
+        "effective march 1, 2026",
+        "15 paid annual leave days",
+        "650,000 vnd",
+        "aetherdesk portal before 17:00 on the preceding business day",
+        "4 paid leave days",
+    ]
+    for fact in expected_facts:
+        assert fact in normalized, f"PDF ingestion lost required fact: {fact}"

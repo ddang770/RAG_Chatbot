@@ -47,3 +47,9 @@ skills-lock.json
 
 # Memory files (personal notes)
 memory/
+
+# Local database and environment
+.env.*
+!.env.example
+*.dump
+*.sql.gz

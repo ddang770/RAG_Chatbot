@@ -14,11 +14,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from openai import APIConnectionError, APITimeoutError, APIStatusError, InternalServerError, RateLimitError
 
-from app.chatbot.local_client import chat_general, chat_rag
-from app.chatbot.openrouter_client import ask_openrouter, ask_openrouter_with_history, ask_openrouter_general
-from app.config import CHUNK_OVERLAP, CHUNK_SIZE, SIMILARITY_THRESHOLD, TOP_K
+from app.chatbot.openrouter_client import ask_openrouter, ask_openrouter_with_history
+from app.config import CHUNK_OVERLAP, CHUNK_SIZE, TOP_K
 from app.database.chat_store import (
     add_message,
     create_session,
@@ -65,17 +63,10 @@ app.add_middleware(
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     """Catch unhandled exceptions and return a JSON error instead of a bare 500."""
-    logger.error(
-        "Unhandled exception on %s %s (%s)",
-        request.method,
-        request.url.path,
-        type(exc).__name__,
-    )
+    logger.error("Unhandled exception on %s %s (%s)", request.method, request.url.path, type(exc).__name__)
     return JSONResponse(
-        status_code=503 if isinstance(
-            exc, (APIConnectionError, APITimeoutError, APIStatusError)
-        ) else 500,
-        content={"detail": "The service is temporarily unavailable. Please try again shortly."},
+        status_code=500,
+        content={"detail": "The request could not be completed. Please check the backend logs and try again."},
     )
 
 
@@ -175,77 +166,25 @@ def resolve_document_references(
 # ── Helpers ────────────────────────────────────────────────
 
 
+NO_CONTEXT_ANSWER = "I don't have enough information to answer that from the provided document."
+
+
 def _answer_with_fallback(
     query: str,
     results: list[dict[str, Any]],
     chat_history: list[dict[str, str]] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """
-    Generate an answer using OpenRouter with a fallback to the local LLM.
-
-    If OpenRouter is rate-limited (429), falls back to the local RAG model
-    so the chatbot stays responsive.
-
-    Args:
-        query: The user's question.
-        results: Retrieved chunks from vector search.
-        chat_history: Optional conversation history for multi-turn context.
-
-    Returns:
-        Tuple of (answer_text, sources_list).
-    """
-    try:
-        if chat_history:
-            answer = ask_openrouter_with_history(query, results, chat_history)
-        else:
-            answer = ask_openrouter(query, results)
-    except (APIConnectionError, APITimeoutError, RateLimitError, InternalServerError) as exc:
-        logger.warning("OpenRouter unavailable (%s); trying local RAG fallback", type(exc).__name__)
-        try:
-            answer = chat_rag(query, results)
-        except Exception as fallback_exc:
-            logger.error("Local RAG fallback failed (%s)", type(fallback_exc).__name__)
-            raise RuntimeError(
-                "Both the primary AI service and its fallback are temporarily unavailable."
-            ) from None
-    except APIStatusError as exc:
-        if exc.status_code in (408, 429) or exc.status_code >= 500:
-            logger.warning("OpenRouter returned HTTP %s; trying local RAG fallback", exc.status_code)
-            try:
-                answer = chat_rag(query, results)
-            except Exception as fallback_exc:
-                logger.error("Local RAG fallback failed (%s)", type(fallback_exc).__name__)
-                raise RuntimeError(
-                    "Both the primary AI service and its fallback are temporarily unavailable."
-                ) from None
-        else:
-            logger.error("OpenRouter rejected request with HTTP %s", exc.status_code)
-            raise RuntimeError(
-                f"AI service rejected the request (HTTP {exc.status_code}). Check model/API configuration."
-            ) from None
-
+    """Generate a document-grounded answer; never switch to general chat."""
+    if chat_history:
+        answer = ask_openrouter_with_history(query, results, chat_history)
+    else:
+        answer = ask_openrouter(query, results)
     answer = to_plain_text(answer)
-
     sources = [
         {"id": r["id"], "content": r["content"], "similarity": r["similarity"]}
         for r in results
     ]
     return answer, sources
-
-
-def _general_answer(query: str) -> str:
-    """Use local chat first, then OpenRouter if the local endpoint is offline."""
-    try:
-        return to_plain_text(chat_general(query))
-    except Exception as local_exc:
-        logger.warning("Local general-chat endpoint unavailable (%s)", type(local_exc).__name__)
-        try:
-            return to_plain_text(ask_openrouter_general(query))
-        except Exception as remote_exc:
-            logger.error("General-chat fallbacks unavailable (%s)", type(remote_exc).__name__)
-            raise RuntimeError(
-                "The AI services are temporarily unavailable. Please try again shortly."
-            ) from None
 
 
 # ── Endpoints ────────────────────────────────────────────
@@ -276,7 +215,7 @@ def health():
 def upload_document(file: UploadFile = File(...)):
     """
     Upload a document — extracts text, chunks it, embeds via OpenRouter,
-    and stores in Supabase pgvector.
+    and stores in local PostgreSQL + pgvector.
 
     Supported formats: PDF, DOCX, XLSX, XLS, PPTX
     """
@@ -287,7 +226,11 @@ def upload_document(file: UploadFile = File(...)):
         )
 
     # Save uploaded file temporarily
-    unique_name = f"{uuid.uuid4()}_{file.filename}"
+    # Strip client-supplied path components before using the filename.
+    original_filename = (file.filename or "").replace("\\", "/").split("/")[-1].strip()
+    if not original_filename:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    unique_name = f"{uuid.uuid4()}_{original_filename}"
     tmp_path = UPLOAD_DIR / unique_name
 
     with open(tmp_path, "wb") as f:
@@ -295,7 +238,7 @@ def upload_document(file: UploadFile = File(...)):
 
     try:
         # Extract text (routes by extension automatically)
-        text = extract_text(str(tmp_path), file.filename)
+        text = extract_text(str(tmp_path), original_filename)
 
         if not text.strip():
             raise HTTPException(
@@ -316,7 +259,7 @@ def upload_document(file: UploadFile = File(...)):
         embeddings = embed_batch(chunks)
 
         # Store
-        title = file.filename
+        title = original_filename
         count = store_chunks(chunks, embeddings, title)
 
         return UploadResponse(
@@ -356,8 +299,8 @@ def remove_document(title: str):
 @app.post("/api/chat", response_model=ChatResponse)
 def chat(request: ChatRequest):
     """
-    Ask a question (stateless) — retrieves relevant chunks and generates an answer.
-    Falls back to the general chat model when no relevant document context is found.
+    Ask a question using document context only. If no chunks exist, abstain;
+    never answer from general model knowledge.
     """
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty")
@@ -371,22 +314,11 @@ def chat(request: ChatRequest):
     )
 
     if not results:
-        # No document results at all → use the general chat model
-        answer = _general_answer(query)
-        return ChatResponse(answer=answer, sources=[])
+        # Strict document QA: never use pretrained general knowledge as fallback.
+        return ChatResponse(answer=NO_CONTEXT_ANSWER, sources=[])
 
-    # Check if the best-matched chunk is relevant enough
-    max_similarity = max(r.get("similarity", 0) for r in results)
-    if max_similarity < SIMILARITY_THRESHOLD and not filter_titles:
-        # Retrieved chunks are below the relevance threshold and no document
-        # was explicitly named → use general chat
-        answer = _general_answer(query)
-        return ChatResponse(answer=answer, sources=[])
-
-    # Relevant context found → use strict RAG (with OpenRouter fallback)
-    # Note: if filter_titles is set (user named a specific document), we
-    # skip the similarity threshold check — the user explicitly asked about
-    # that document so we should answer from it.
+    # Similarity thresholds are model- and corpus-dependent. Keep retrieved
+    # candidates and let the grounded prompt abstain if they lack evidence.
     answer, sources = _answer_with_fallback(query, results)
 
     return ChatResponse(
@@ -455,21 +387,22 @@ def api_send_message(session_id: int, body: SessionMessageRequest):
         filter_titles=filter_titles,
     )
 
-    if not results or (max((r.get("similarity", 0) for r in results), default=0) < SIMILARITY_THRESHOLD and not filter_titles):
-        # No relevant document context → use the general chat model
-        # (unless the user explicitly named a document — then use results anyway)
-        answer = _general_answer(query)
+    if not results:
+        # No retrieved document chunks: abstain rather than use general knowledge.
+        answer = NO_CONTEXT_ANSWER
         sources: list[dict[str, Any]] = []
     else:
-        # Build history from previous messages for context
+        # History can clarify follow-up questions, but is not a factual source.
         history = get_messages(session_id)
         chat_history = [
             {"role": m["role"], "content": m["content"]}
-            for m in history
+            for m in history[:-1]
             if m["role"] in ("user", "assistant")
         ]
 
-        # 3. Generate answer with conversation history (with OpenRouter fallback)
+        # Always answer from retrieved document context, regardless of a
+        # hard-coded similarity threshold. The system prompt enforces abstention
+        # when the answer is not supported by that context.
         answer, sources = _answer_with_fallback(query, results, chat_history)
 
     # 4. Save the assistant response

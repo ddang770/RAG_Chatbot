@@ -1,234 +1,98 @@
-# Nexus — RAG Chatbot
+# RAG Chatbot — OpenRouter + Local PostgreSQL/pgvector
 
-A Retrieval-Augmented Generation chatbot with multi-session conversations, document management, and a hybrid LLM architecture — all served as a single-page app.
+A document question-answering application. Documents are extracted, split into chunks, embedded through OpenRouter, and stored in a **local PostgreSQL database with pgvector**. All chat generation (RAG and general chat) also uses **OpenRouter only**. No Supabase and no local LLM are used.
 
-**Upload a document** (PDF, DOCX, XLSX, PPTX) → it's chunked, embedded via OpenRouter, and stored in Supabase's pgvector database. **Ask questions** → relevant chunks are retrieved, and the LLM answers based *only* on the source document.
+## Architecture
 
-```
-┌────────────────────────────────────────────────────────────────┐
-│  Upload → Extract → Chunk → Embed                               │
-│                                    ↓                            │
-│                          Supabase pgvector                       │
-│                                    ↓                            │
-│  Question → Embed → Vector Search → Top-k Chunks               │
-│                                    ↓                            │
-│                   ┌──────────────────────────┐                  │
-│                   │  Similarity ≥ 0.5        │                  │
-│                   │  OR doc named?           │                  │
-│                   └───┬──────────────┬───────┘                  │
-│                       │ YES          │ NO                       │
-│                       ▼              ▼                          │
-│          ┌──────────────────┐  ┌──────────────────┐             │
-│          │ OpenRouter LLM   │  │ General Chat     │             │
-│          │ (strict RAG      │  │ (no RAG context) │             │
-│          │  with chunks)    │  │ self-hosted LLM  │             │
-│          └────┬─────────────┘  └──────────────────┘             │
-│               │                                                  │
-│         429?──┤                                                  │
-│               │ YES                                              │
-│               ▼                                                  │
-│          ┌──────────────────┐                                   │
-│          │ Self-hosted LLM  │                                   │
-│          │ (RAG, same       │                                   │
-│          │  chunks)         │                                   │
-│          └──────────────────┘                                   │
-└────────────────────────────────────────────────────────────────┘
-```
+1. FastAPI receives document uploads and chat questions.
+2. OpenRouter Embeddings creates vectors for document chunks and user queries.
+3. Local PostgreSQL + pgvector stores documents, vectors, sessions, and messages.
+4. pgvector performs cosine-similarity retrieval.
+5. OpenRouter Chat generates the answer. If OpenRouter is unavailable after retries, the request returns a safe error; it does not switch to another model/provider.
 
-**Two independent fallback paths:**
-1. **Low similarity + no doc named** → general chat model with no document context.
-2. **OpenRouter 429** → self-hosted LLM using the *same* retrieved chunks (still RAG).
-
-## Stack
-
-| Layer | Choice |
-|-------|--------|
-| Backend | [FastAPI](https://fastapi.tiangolo.com/) (Python) |
-| Frontend | Vanilla HTML/CSS/JS — served by FastAPI (branded **Nexus**) |
-| RAG LLM | [OpenRouter](https://openrouter.ai/) — model-agnostic gateway |
-| Fallback LLM | Self-hosted endpoint ([OpenAI-compatible](https://openai.com)) |
-| Embeddings | OpenRouter — `nvidia/nemotron-3-embed-1b:free` (2048-d) |
-| Vector DB | [Supabase](https://supabase.com/) + pgvector |
-| Chunking | Recursive character split via tiktoken (~1000 chars, 200 overlap) |
-
-### Why OpenRouter?
-
-Chat and embedding models are configured via OpenRouter, so the backend can run on free-tier models for development/testing or be pointed at Claude, GPT-4o, Gemini 2.5, or any other OpenRouter-supported model with a single config change — no code changes required.
-
-The current default chat model is `nvidia/nemotron-3-ultra-550b-a55b:free`. Swap it by changing `OPENROUTER_CHAT_MODEL` in `.env`.
-
-## Features
-
-- **Multi-session conversations** — create, switch, rename, and delete conversations. History persists in Supabase across page refreshes.
-- **Document management** — upload and delete documents from the sidebar. Supported formats: PDF, DOCX, XLSX/XLS, PPTX.
-- **Document @-mention** — type `@` in the chat input to filter by a specific uploaded document.
-- **Hybrid answering** — document questions use strict RAG; off-topic questions or explicit document name mentions fall back gracefully.
-- **Rate-limit resilience** — if the OpenRouter free tier hits a 429, the backend falls back to the self-hosted chat model without errors.
-- **Auto-titling** — sessions are automatically renamed to the first question you ask.
-- **Source expanders** — each assistant answer shows the retrieved source chunks in an expandable accordion.
-- **Dark theme** — gray-900/800/700 palette with blue-500 accent, responsive layout (sidebar becomes a slide-out drawer on mobile).
-
-## Prerequisites
+## Requirements
 
 - Python 3.10+
-- A [Supabase](https://supabase.com) project (free tier works)
-- An [OpenRouter](https://openrouter.ai/keys) API key (free tier works for development)
-
-### Optional
-
-- A self-hosted LLM endpoint (any OpenAI-compatible server) — the general-chat fallback and OpenRouter rate-limit escape hatch. If omitted, the app falls back gracefully via OpenRouter.
+- Docker Desktop with Docker Compose
+- An OpenRouter API key and access to the configured chat and embedding models
 
 ## Setup
 
-### 1. Clone & install
+### 1. Configure environment
 
-```bash
+```powershell
+Copy-Item .env.example .env
+```
+
+Edit `.env` and set `OPENROUTER_API_KEY`. Set a private `POSTGRES_PASSWORD` and make sure `DATABASE_URL` uses the same password. Never commit or share `.env`.
+
+### 2. Start local PostgreSQL + pgvector
+
+```powershell
+docker compose up -d
+```
+
+Wait until the container is healthy, then initialize the database:
+
+```powershell
+Get-Content .\scripts\init_db.sql | docker exec -i rag-chatbot-postgres psql -U rag_user -d rag_chatbot
+Get-Content .\scripts\init_chat_history.sql | docker exec -i rag-chatbot-postgres psql -U rag_user -d rag_chatbot
+```
+
+The SQL scripts are safe to run again. The Docker volume persists data across container restarts. To permanently delete the local database, `docker compose down -v` will remove the volume; do not run this unless you intend to delete all stored documents and chat history.
+
+### 3. Install Python dependencies
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-### 2. Environment variables
+### 4. Run the API
 
-Copy `.env.example` to `.env` and fill in your credentials:
-
-```env
-SUPABASE_URL=https://your-project-id.supabase.co
-SUPABASE_KEY=your-supabase-anon-key
-OPENROUTER_API_KEY=sk-or-v1-your-openrouter-key
-OPENROUTER_CHAT_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free
-```
-
-| Variable | Required | Description |
-|----------|----------|-------------|
-| `SUPABASE_URL` | Yes | Supabase project URL |
-| `SUPABASE_KEY` | Yes | Supabase anon/public key |
-| `OPENROUTER_API_KEY` | Yes | OpenRouter API key (chat + embeddings) |
-| `OPENROUTER_CHAT_MODEL` | No | OpenRouter chat model (default: `nvidia/nemotron-3-ultra-550b-a55b:free`) |
-| `OPENROUTER_EMBEDDING_MODEL` | No | OpenRouter embedding model (default: `nvidia/nemotron-3-embed-1b:free`) |
-| `OPENROUTER_BASE_URL` | No | OpenRouter API base URL (default: `https://openrouter.ai/api/v1`) |
-| `OPENROUTER_RPM` | No | Rate limit — requests per minute (default: `10`) |
-| `GEMINI_API_KEY` | No | Legacy — only needed if switching back to Gemini |
-| `LOCAL_CHAT_ENDPOINT` | No | Self-hosted LLM endpoint URL (fallback) |
-| `LOCAL_CHAT_API_KEY` | No | API key for the self-hosted endpoint |
-| `LOCAL_CHAT_MODEL` | No | Model name on the self-hosted endpoint (default: `auto/best-chat`) |
-
-### 3. Database setup
-
-Open your Supabase project's **SQL Editor** and run these scripts **in order**:
-
-1. `scripts/init_db.sql` — creates the `documents` table with pgvector, the `match_documents` search function, and RLS policies.
-2. `scripts/init_chat_history.sql` — creates the `chat_sessions` and `chat_messages` tables with cascading deletes and auto-timestamps.
-
-### 4. Start the app
-
-```bash
+```powershell
 uvicorn app.main:app --reload
 ```
 
-Then open **http://localhost:8000** in your browser.
+Open http://127.0.0.1:8000.
 
-That's it — one command. The API and frontend are served from the same process.
+## Environment variables
 
-- App: http://localhost:8000
-- API docs: http://localhost:8000/docs
+| Variable | Purpose |
+|---|---|
+| `OPENROUTER_API_KEY` | OpenRouter key for chat + embeddings |
+| `OPENROUTER_CHAT_MODEL` | OpenRouter chat model ID |
+| `OPENROUTER_EMBEDDING_MODEL` | OpenRouter embedding model ID |
+| `EMBEDDING_DIMENSION` | Must match embedding model output and SQL vector dimension (default 2048) |
+| `OPENROUTER_TIMEOUT` | Request timeout in seconds |
+| `OPENROUTER_MAX_RETRIES` | Retry count for transient connection, timeout, 429 and server errors |
+| `OPENROUTER_RPM` | Client-side request pacing |
+| `DATABASE_URL` | Local PostgreSQL connection string |
+| `POSTGRES_PASSWORD` | Password used by Docker Compose for the local database |
 
-> **Note:** The old Streamlit frontend has been removed. The current frontend is the vanilla SPA served directly by FastAPI on port 8000.
+## Important notes
 
-### 5. Free-tier rate limits
+- **No Supabase:** the backend connects directly to local PostgreSQL.
+- **No local LLM:** every generated answer is sent to OpenRouter. If OpenRouter fails after retries, the API returns an error instead of silently using another provider.
+- **Embeddings also require OpenRouter availability.** Retrieval cannot proceed if the embedding endpoint is unavailable.
+- Chat is strict document QA: it never uses general model knowledge as a fallback. A similarity threshold must not route a document question to general chat; low-scoring retrieved chunks are still passed to the grounded prompt, which must abstain if they do not contain evidence.
+- If you change the embedding model, delete and re-ingest all documents. Vectors created by different embedding models are not comparable even if they have the same dimension.
+- The default embedding dimension is 2048. If you change the embedding model, verify its actual output dimension and update both `EMBEDDING_DIMENSION` and `VECTOR(n)` in `scripts/init_db.sql`. Existing vectors must be re-embedded when changing models/dimensions.
+- 2048-dimensional `vector` values are queried using exact cosine distance. The standard pgvector HNSW/IVFFlat `vector` indexes have a 2000-dimension limit, so this project intentionally does not create one for the default dimension.
+- Never expose `.env`, API keys, database passwords, or unredacted request headers in logs/screenshots.
 
-OpenRouter free models are limited to roughly 10–20 requests per minute (depending on the model). The client includes a built-in rate limiter. If you hit `429` errors, wait a few minutes or switch to a different free model by changing `OPENROUTER_CHAT_MODEL` in `.env`.
+## Tests
 
-## API Endpoints
+Run the automated test suite from the project root:
 
-### System
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/` | Serves the SPA frontend |
-| GET | `/api/health` | Health check |
-
-### Documents
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/api/documents` | List uploaded documents |
-| POST | `/api/upload` | Upload & process a document (PDF, DOCX, XLSX, PPTX) |
-| DELETE | `/api/documents/{title}` | Delete a document and its chunks |
-
-### Chat Sessions
-
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | `/api/chat/sessions` | Create a new session |
-| GET | `/api/chat/sessions` | List sessions (newest first) |
-| GET | `/api/chat/sessions/{id}` | Get session details |
-| PATCH | `/api/chat/sessions/{id}` | Rename a session |
-| DELETE | `/api/chat/sessions/{id}` | Delete session + messages |
-| GET | `/api/chat/sessions/{id}/messages` | Get all messages (oldest first) |
-| POST | `/api/chat/sessions/{id}/messages` | Send message → RAG → save response |
-
-### Legacy
-
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | `/api/chat` | Stateless Q&A (no history saved) |
-
-## Project Structure
-
-```
-RAG_Chatbot/
-├── app/                      # FastAPI backend
-│   ├── main.py                    # Entry point & all endpoints
-│   ├── config.py                  # Env vars & settings
-│   ├── database/
-│   │   ├── supabase_client.py     # Supabase connection singleton
-│   │   ├── vector_store.py        # Documents CRUD + vector search
-│   │   └── chat_store.py          # Chat sessions & messages CRUD
-│   ├── ingestion/
-│   │   ├── document_processor.py  # Multi-format text extraction
-│   │   ├── chunker.py             # Recursive text chunking (~1000 chars)
-│   │   └── embedder.py            # OpenRouter embedding API client
-│   └── chatbot/
-│       ├── openrouter_client.py   # OpenRouter LLM (strict RAG)
-│       └── local_client.py        # Self-hosted LLM (fallback)
-├── static/                   # Vanilla SPA frontend
-│   ├── index.html                 # App shell (branded "Nexus")
-│   ├── css/style.css              # Dark theme styles
-│   └── js/app.js                  # Chat app logic (no frameworks)
-├── scripts/                  # Database setup
-│   ├── init_db.sql                # Documents table + match_documents
-│   └── init_chat_history.sql      # Chat sessions/messages tables
-├── tests/                    # Test suite
-├── .env.example              # Environment variable template
-└── requirements.txt          # Python dependencies
+```powershell
+pytest -q
 ```
 
-## How It Works
+The unit tests mock PostgreSQL connections where appropriate, so they do not delete or modify your real database. They verify vector parameter adaptation, SQL parameter ordering, document extraction, strict-RAG fallback behavior, and that the supplied AetherVN policy PDF retains all facts used in its four sample questions. A live end-to-end test still requires your Docker PostgreSQL/pgvector service and valid OpenRouter credentials.
 
-1. **Upload a document** — the system extracts text (PDF via pypdf, DOCX via python-docx, XLSX via openpyxl, PPTX via python-pptx), splits it into overlapping chunks of ~1000 characters, generates embeddings via OpenRouter's embedding API, and stores everything in Supabase's pgvector.
+## Supported document formats
 
-2. **Ask a question** — the query is embedded using the same OpenRouter model, the top-5 most similar chunks are retrieved via cosine similarity, and the LLM answers based *only* on those chunks.
-
-3. **Hybrid fallback** — if the retrieved chunks don't meet the similarity threshold (0.5) and no document was explicitly named, the query is answered by the general-chat model instead, so the bot can hold a normal conversation.
-
-4. **OpenRouter fallback** — if the free-tier rate limit is hit (HTTP 429), the backend automatically falls back to the self-hosted LLM with the same document context, so the app never crashes on rate limits.
-
-## Document Support
-
-| Format | Library | Status |
-|--------|---------|--------|
-| PDF (`.pdf`) | pypdf | ✅ |
-| Word (`.docx`) | python-docx | ✅ — paragraphs + tables |
-| Excel (`.xlsx`, `.xls`) | openpyxl | ✅ — all sheets, row-by-row |
-| PowerPoint (`.pptx`) | python-pptx | ✅ — slides + tables + XML fallback |
-
-## API connection resilience
-
-The chat and embedding clients use bounded retries and longer network timeouts to
-handle temporary upstream failures. RAG generation falls back to the configured
-local chat endpoint when OpenRouter is unavailable. General chat tries OpenRouter
-if the local endpoint cannot be reached.
-
-If requests still fail, check that the services are reachable from the machine
-running the backend, verify the model IDs and endpoint URLs in your local `.env`,
-and check the provider's service status and rate limits. Do not paste API keys
-into logs, issue reports, screenshots, or source control.
+PDF, DOCX, XLSX, XLS, PPTX. Legacy `.xls` extraction uses `xlrd`; `.xlsx` extraction uses `openpyxl`.

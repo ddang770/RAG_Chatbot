@@ -1,38 +1,51 @@
-from typing import Any
+from math import isfinite
+from typing import Any, Sequence
 
-from app.database.supabase_client import get_supabase
+from pgvector import Vector
+
+from app.config import EMBEDDING_DIMENSION
+from app.database.postgres import get_connection
 
 
-def store_chunks(
-    chunks: list[str],
-    embeddings: list[list[float]],
-    title: str,
-) -> int:
-    """
-    Insert chunk text + embedding vectors into the documents table.
+def _to_vector(values: Sequence[float], *, label: str) -> Vector:
+    """Validate and adapt a Python embedding to pgvector's VECTOR type."""
+    if len(values) != EMBEDDING_DIMENSION:
+        raise ValueError(
+            f"{label} dimension mismatch: expected {EMBEDDING_DIMENSION}, got {len(values)}"
+        )
+    try:
+        normalized = [float(value) for value in values]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must contain only numeric values") from exc
+    if not all(isfinite(value) for value in normalized):
+        raise ValueError(f"{label} must contain only finite values")
+    return Vector(normalized)
 
-    Args:
-        chunks: List of text chunks.
-        embeddings: Corresponding embedding vectors.
-        title: Source PDF filename.
 
-    Returns:
-        Number of rows inserted.
-    """
-    supabase = get_supabase()
+def store_chunks(chunks: list[str], embeddings: list[list[float]], title: str) -> int:
+    if len(chunks) != len(embeddings):
+        raise ValueError("Chunks and embeddings must have the same length")
+    if not chunks:
+        return 0
+    if not title or not title.strip():
+        raise ValueError("Document title cannot be empty")
 
-    rows = [
-        {
-            "title": title,
-            "chunk_index": i,
-            "content": chunk,
-            "embedding": embedding,
-        }
-        for i, (chunk, embedding) in enumerate(zip(chunks, embeddings))
-    ]
+    rows = []
+    for index, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
+        if not isinstance(chunk, str) or not chunk.strip():
+            raise ValueError(f"Chunk at index {index} cannot be empty")
+        rows.append((title, index, chunk, _to_vector(embedding, label=f"Embedding at index {index}")))
 
-    result = supabase.table("documents").insert(rows).execute()
-    return len(result.data) if result.data else 0
+    with get_connection() as conn, conn.cursor() as cur:
+        # Re-uploading a document with the same filename replaces its old
+        # chunks atomically; a failed insert rolls the deletion back.
+        cur.execute("DELETE FROM documents WHERE title = %s", (title,))
+        cur.executemany(
+            """INSERT INTO documents (title, chunk_index, content, embedding)
+               VALUES (%s, %s, %s, %s)""",
+            rows,
+        )
+    return len(rows)
 
 
 def search_similar(
@@ -40,57 +53,36 @@ def search_similar(
     top_k: int = 5,
     filter_titles: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """
-    Search for the most similar chunks via cosine similarity.
+    query_vector = _to_vector(query_embedding, label="Query embedding")
+    limit = max(1, min(int(top_k), 50))
 
-    Args:
-        query_embedding: The embedding vector to search with.
-        top_k: Number of results to return.
-        filter_titles: Optional list of document titles to restrict search to.
-
-    Returns:
-        List of dicts with 'id', 'content', 'similarity', 'title'.
-    """
-    supabase = get_supabase()
-
-    params: dict[str, Any] = {
-        "query_embedding": query_embedding,
-        "match_count": top_k,
-    }
-    if filter_titles:
-        params["filter_titles"] = filter_titles
-
-    result = supabase.rpc(
-        "match_documents",
-        params,
-    ).execute()
-
-    return result.data if result.data else []
+    with get_connection() as conn, conn.cursor() as cur:
+        sql = """SELECT id, title, content, chunk_index,
+                        1 - (embedding <=> %s) AS similarity
+                 FROM documents WHERE embedding IS NOT NULL"""
+        params: list[Any] = [query_vector]
+        if filter_titles:
+            sql += " AND title = ANY(%s)"
+            params.append(filter_titles)
+        sql += " ORDER BY embedding <=> %s LIMIT %s"
+        # Both placeholders must receive pgvector.Vector, not a Python list
+        # (which Psycopg adapts as double precision[]).
+        params.extend([query_vector, limit])
+        cur.execute(sql, params)
+        return [dict(row) for row in cur.fetchall()]
 
 
 def list_documents() -> list[dict[str, Any]]:
-    """Return distinct document titles with chunk counts."""
-    supabase = get_supabase()
-    result = (
-        supabase.table("documents")
-        .select("title", count="exact")
-        .order("created_at", desc=True)
-        .execute()
-    )
-    # Deduplicate by title — the raw query returns one row per chunk,
-    # not one row per document. Without aggregation, we collapse in Python.
-    seen: set[str] = set()
-    unique: list[dict[str, Any]] = []
-    for doc in result.data or []:
-        title = doc.get("title")
-        if title and title not in seen:
-            seen.add(title)
-            unique.append(doc)
-    return unique
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT title, COUNT(*) AS chunk_count,
+                      MAX(created_at) AS created_at
+               FROM documents GROUP BY title ORDER BY MAX(created_at) DESC"""
+        )
+        return [dict(row) for row in cur.fetchall()]
 
 
 def delete_document(title: str) -> int:
-    """Delete all chunks for a given document title."""
-    supabase = get_supabase()
-    result = supabase.table("documents").delete().eq("title", title).execute()
-    return len(result.data) if result.data else 0
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM documents WHERE title = %s", (title,))
+        return cur.rowcount

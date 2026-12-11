@@ -82,6 +82,34 @@ def _extract_docx(file_path: str) -> str:
 # ── XLSX / XLS extraction ────────────────────────────────────────────
 
 
+def _extract_xls(file_path: str) -> str:
+    """Extract text from a legacy .xls workbook via xlrd."""
+    try:
+        import xlrd
+    except ImportError as exc:
+        raise ImportError(
+            "xlrd is required to process .xls files. Install it with: pip install xlrd"
+        ) from exc
+
+    workbook = xlrd.open_workbook(file_path, on_demand=True)
+    parts: list[str] = []
+    try:
+        for sheet in workbook.sheets():
+            rows = [f"--- Sheet: {sheet.name} ---"]
+            row_count = 0
+            for row_index in range(sheet.nrows):
+                values = sheet.row_values(row_index)
+                if all(value is None or (isinstance(value, str) and not value.strip()) for value in values):
+                    continue
+                rows.append(" | ".join(str(value).strip() if value is not None else "" for value in values))
+                row_count += 1
+            if row_count:
+                parts.append("\n".join(rows))
+    finally:
+        workbook.release_resources()
+    return "\n\n".join(parts)
+
+
 def _extract_xlsx(file_path: str) -> str:
     """Extract text from an Excel workbook via openpyxl.
 
@@ -214,8 +242,10 @@ def extract_text(file_path: str, filename: str) -> str:
         return _extract_pdf(file_path)
     elif ext == ".docx":
         return _extract_docx(file_path)
-    elif ext in (".xlsx", ".xls"):
+    elif ext == ".xlsx":
         return _extract_xlsx(file_path)
+    elif ext == ".xls":
+        return _extract_xls(file_path)
     elif ext == ".pptx":
         return _extract_pptx(file_path)
     else:

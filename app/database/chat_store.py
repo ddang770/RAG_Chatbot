@@ -1,98 +1,57 @@
 from typing import Any
+from psycopg.types.json import Jsonb
 
-from app.database.supabase_client import get_supabase
+from app.database.postgres import get_connection
 
 
 def create_session(title: str = "New Chat") -> dict[str, Any]:
-    """Create a new chat session and return it."""
-    supabase = get_supabase()
-    result = (
-        supabase.table("chat_sessions")
-        .insert({"title": title})
-        .execute()
-    )
-    return result.data[0] if result.data else {}
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("INSERT INTO chat_sessions (title) VALUES (%s) RETURNING *", (title,))
+        return dict(cur.fetchone())
 
 
 def list_sessions(limit: int = 50) -> list[dict[str, Any]]:
-    """List chat sessions, newest first. Returns id, title, created_at, updated_at."""
-    supabase = get_supabase()
-    result = (
-        supabase.table("chat_sessions")
-        .select("id, title, created_at, updated_at")
-        .order("updated_at", desc=True)
-        .limit(limit)
-        .execute()
-    )
-    return result.data if result.data else []
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT id, title, created_at, updated_at FROM chat_sessions ORDER BY updated_at DESC LIMIT %s", (limit,))
+        return [dict(r) for r in cur.fetchall()]
 
 
 def get_session(session_id: int) -> dict[str, Any] | None:
-    """Get a single session by id."""
-    supabase = get_supabase()
-    result = (
-        supabase.table("chat_sessions")
-        .select("*")
-        .eq("id", session_id)
-        .execute()
-    )
-    return result.data[0] if result.data else None
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT * FROM chat_sessions WHERE id = %s", (session_id,))
+        row = cur.fetchone()
+        return dict(row) if row else None
 
 
 def update_session_title(session_id: int, title: str) -> dict[str, Any] | None:
-    """Update the title of a chat session."""
-    supabase = get_supabase()
-    result = (
-        supabase.table("chat_sessions")
-        .update({"title": title})
-        .eq("id", session_id)
-        .execute()
-    )
-    return result.data[0] if result.data else None
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE chat_sessions SET title = %s, updated_at = NOW() WHERE id = %s RETURNING *", (title, session_id))
+        row = cur.fetchone()
+        return dict(row) if row else None
 
 
 def delete_session(session_id: int) -> bool:
-    """Delete a session and all its messages (CASCADE)."""
-    supabase = get_supabase()
-    # ON DELETE CASCADE handles messages
-    result = (
-        supabase.table("chat_sessions")
-        .delete()
-        .eq("id", session_id)
-        .execute()
-    )
-    return len(result.data) > 0
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM chat_sessions WHERE id = %s", (session_id,))
+        return cur.rowcount > 0
 
 
-def add_message(
-    session_id: int,
-    role: str,
-    content: str,
-    sources: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Add a message to a session. Returns the created message."""
-    supabase = get_supabase()
-
-    row: dict[str, Any] = {
-        "session_id": session_id,
-        "role": role,
-        "content": content,
-    }
-    if sources is not None:
-        row["sources"] = sources
-
-    result = supabase.table("chat_messages").insert(row).execute()
-    return result.data[0] if result.data else {}
+def add_message(session_id: int, role: str, content: str,
+                sources: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """INSERT INTO chat_messages (session_id, role, content, sources)
+               VALUES (%s, %s, %s, %s) RETURNING id, role, content, sources, created_at""",
+            (session_id, role, content, Jsonb(sources) if sources is not None else None),
+        )
+        row = dict(cur.fetchone())
+        if row.get("created_at") is not None:
+            row["created_at"] = row["created_at"].isoformat()
+        return row
 
 
 def get_messages(session_id: int) -> list[dict[str, Any]]:
-    """Get all messages for a session, oldest first."""
-    supabase = get_supabase()
-    result = (
-        supabase.table("chat_messages")
-        .select("id, role, content, sources, created_at")
-        .eq("session_id", session_id)
-        .order("created_at")
-        .execute()
-    )
-    return result.data if result.data else []
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("""SELECT id, role, content, sources, created_at
+                       FROM chat_messages WHERE session_id = %s ORDER BY created_at, id""", (session_id,))
+        return [dict(r) for r in cur.fetchall()]

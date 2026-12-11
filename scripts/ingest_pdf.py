@@ -92,17 +92,17 @@ def main(pdf_path: str):
         # Pace: stay under 100 texts/min (1.67 texts/sec)
         time.sleep(len(batch) / _MIN_TEXTS_PER_SEC)
 
-    print(f"   OK - Generated {len(all_embeddings)} embeddings (768-d each)")
+    print(f"   OK - Generated {len(all_embeddings)} embeddings")
 
     # 3b. Sanitize chunks (remove chars PG rejects, like null bytes)
     chunks = [_sanitize_text(c) for c in chunks]
 
-    # 4. Store in Supabase
-    print("   Storing in Supabase...")
+    # 4. Store in local PostgreSQL + pgvector
+    print("   Storing in local PostgreSQL...")
     count = store_chunks(chunks, all_embeddings, title)
     print(f"   OK - Stored {count} rows in the documents table")
 
-    print(f"\nDone! '{title}' is now in Supabase.")
+    print(f"\nDone! '{title}' is now in local PostgreSQL.")
 
 
 if __name__ == "__main__":

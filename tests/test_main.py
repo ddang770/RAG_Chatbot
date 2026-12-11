@@ -1,6 +1,6 @@
 """Smoke tests for utility functions in app/main.py.
 
-Tests here mock the Supabase-backed ``list_documents`` call so they
+Tests here mock the database-backed ``list_documents`` call so they
 can run without a live database connection.
 """
 
@@ -114,3 +114,77 @@ class TestResolveDocumentReferencesWithMentionedDocs:
         )
 
         assert titles == ["shared.pdf"]
+
+
+def test_chat_uses_retrieved_context_even_below_old_similarity_threshold(monkeypatch):
+    """A low cosine score must not trigger an ungrounded general-chat fallback."""
+    from app import main
+
+    retrieved = [{
+        "id": 7,
+        "title": "test.pdf",
+        "content": "Requests must be submitted on AetherDesk before 17:00 on the preceding business day.",
+        "similarity": 0.21,
+    }]
+    monkeypatch.setattr(main, "resolve_document_references", lambda query, docs: (None, query))
+    monkeypatch.setattr(main, "embed_batch", lambda texts: [[0.1, 0.2]])
+    monkeypatch.setattr(main, "search_similar", lambda *args, **kwargs: retrieved)
+    monkeypatch.setattr(main, "_answer_with_fallback", lambda query, results, history=None: (
+        "Submit on AetherDesk before 17:00 on the preceding business day. [Source 1]",
+        [{"id": 7, "content": retrieved[0]["content"], "similarity": 0.21}],
+    ))
+
+    response = main.chat(main.ChatRequest(query="Where do I submit remote work requests?"))
+
+    assert "AetherDesk" in response.answer
+    assert "17:00" in response.answer
+    assert response.sources
+
+
+def test_chat_abstains_when_retrieval_returns_no_chunks(monkeypatch):
+    """No retrieved document context must not invoke a general-purpose answer."""
+    from app import main
+
+    monkeypatch.setattr(main, "resolve_document_references", lambda query, docs: (None, query))
+    monkeypatch.setattr(main, "embed_batch", lambda texts: [[0.1, 0.2]])
+    monkeypatch.setattr(main, "search_similar", lambda *args, **kwargs: [])
+    monkeypatch.setattr(main, "_answer_with_fallback", lambda *args, **kwargs: pytest.fail(
+        "LLM must not be called when retrieval returns no chunks"
+    ))
+
+    response = main.chat(main.ChatRequest(query="What is the company's CEO's name?"))
+
+    assert response.answer == main.NO_CONTEXT_ANSWER
+    assert response.sources == []
+
+
+def test_session_chat_uses_rag_for_low_similarity_results(monkeypatch):
+    """Session endpoint must follow the same strict-RAG policy as /api/chat."""
+    from app import main
+
+    retrieved = [{
+        "id": 9,
+        "title": "test.pdf",
+        "content": "For their own marriage, employees receive 4 paid leave days.",
+        "similarity": 0.18,
+    }]
+    monkeypatch.setattr(main, "get_session", lambda session_id: {"id": session_id, "title": "Existing chat"})
+    monkeypatch.setattr(main, "resolve_document_references", lambda query, docs: (None, query))
+    monkeypatch.setattr(main, "add_message", lambda **kwargs: {"created_at": "2026-01-01T00:00:00"})
+    monkeypatch.setattr(main, "embed_batch", lambda texts: [[0.1, 0.2]])
+    monkeypatch.setattr(main, "search_similar", lambda *args, **kwargs: retrieved)
+    monkeypatch.setattr(main, "get_messages", lambda session_id: [
+        {"role": "user", "content": "How many marriage leave days?"}
+    ])
+    monkeypatch.setattr(main, "_answer_with_fallback", lambda query, results, history=None: (
+        "Employees receive 4 paid leave days. [Source 1]",
+        [{"id": 9, "content": retrieved[0]["content"], "similarity": 0.18}],
+    ))
+
+    response = main.api_send_message(
+        123,
+        main.SessionMessageRequest(query="How many paid leave days for marriage?"),
+    )
+
+    assert "4 paid leave days" in response.content
+    assert response.sources
