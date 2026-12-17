@@ -1,9 +1,5 @@
 import logging
-import os
 import re
-import shutil
-import uuid
-from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
@@ -11,12 +7,11 @@ from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger("rag_chatbot")
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.chatbot.openrouter_client import ask_openrouter, ask_openrouter_with_history
-from app.config import CHUNK_OVERLAP, CHUNK_SIZE, TOP_K
+from app.config import CORS_ORIGINS, TOP_K
 from app.database.chat_store import (
     add_message,
     create_session,
@@ -30,31 +25,31 @@ from app.database.vector_store import (
     delete_document,
     list_documents,
     search_similar,
-    store_chunks,
 )
-from app.ingestion.chunker import chunk_text
-from app.ingestion.document_processor import extract_text, is_supported
 from app.ingestion.embedder import embed_batch
+from app.ingestion.service import ingest_upload_file
+from app.routers.admin_auth import router as admin_auth_router
+from app.routers.admin_documents import router as admin_documents_router
 
-# Ensure the uploads directory exists
-UPLOAD_DIR = Path("uploads")
-UPLOAD_DIR.mkdir(exist_ok=True)
+app = FastAPI(
+    title="RAG Chatbot API",
+    description="Backend API server for document-grounded RAG chat and admin document management.",
+    version="1.2.0",
+    docs_url="/docs",
+    redoc_url="/redoc",
+)
 
-app = FastAPI(title="RAG Chatbot", version="1.1.0")
-
-# CORS — allow local development frontends
+# CORS — allow external frontends (configured via CORS_ORIGINS)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:8501",
-        "http://127.0.0.1:8501",
-        "http://localhost:8000",
-        "http://127.0.0.1:8000",
-    ],
+    allow_origins=CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(admin_auth_router)
+app.include_router(admin_documents_router)
 
 
 # ── Global Exception Handler ──────────────────────────────
@@ -190,28 +185,31 @@ def _answer_with_fallback(
 # ── Endpoints ────────────────────────────────────────────
 
 
-# ── Serve the Single-Page App ────────────────────────────
-
-# Mount static files (CSS, JS, etc.)
-app.mount("/static", StaticFiles(directory="static"), name="static")
+# ── System Endpoints ─────────────────────────────────────
 
 
-@app.get("/")
+@app.get("/", tags=["System"])
 def root():
-    """Serve the SPA frontend."""
-    return FileResponse("static/index.html")
+    """API root information and documentation links."""
+    return {
+        "service": "RAG Chatbot API",
+        "version": "1.2.0",
+        "docs": "/docs",
+        "redoc": "/redoc",
+        "health": "/api/health",
+    }
 
 
-@app.get("/api/health")
+@app.get("/api/health", tags=["System"])
 def health():
-    """Health check endpoint (used by the frontend on load)."""
-    return {"status": "ok", "service": "RAG Chatbot API", "version": "1.1.0"}
+    """Health check endpoint."""
+    return {"status": "ok", "service": "RAG Chatbot API", "version": "1.2.0"}
 
 
 # ── Document Endpoints ───────────────────────────────────
 
 
-@app.post("/api/upload", response_model=UploadResponse)
+@app.post("/api/upload", response_model=UploadResponse, tags=["Documents"])
 def upload_document(file: UploadFile = File(...)):
     """
     Upload a document — extracts text, chunks it, embeds via OpenRouter,
@@ -219,69 +217,22 @@ def upload_document(file: UploadFile = File(...)):
 
     Supported formats: PDF, DOCX, XLSX, XLS, PPTX
     """
-    if not file.filename or not is_supported(file.filename):
-        raise HTTPException(
-            status_code=400,
-            detail="Unsupported file type. Supported formats: PDF, DOCX, XLSX, PPTX",
-        )
-
-    # Save uploaded file temporarily
-    # Strip client-supplied path components before using the filename.
-    original_filename = (file.filename or "").replace("\\", "/").split("/")[-1].strip()
-    if not original_filename:
-        raise HTTPException(status_code=400, detail="Invalid filename")
-    unique_name = f"{uuid.uuid4()}_{original_filename}"
-    tmp_path = UPLOAD_DIR / unique_name
-
-    with open(tmp_path, "wb") as f:
-        shutil.copyfileobj(file.file, f)
-
-    try:
-        # Extract text (routes by extension automatically)
-        text = extract_text(str(tmp_path), original_filename)
-
-        if not text.strip():
-            raise HTTPException(
-                status_code=400,
-                detail="Could not extract any text from the file. It may be scanned, image-only, or empty.",
-            )
-
-        # Chunk
-        chunks = chunk_text(text, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP)
-
-        if not chunks:
-            raise HTTPException(
-                status_code=400,
-                detail="Text was extracted but no chunks were created.",
-            )
-
-        # Embed
-        embeddings = embed_batch(chunks)
-
-        # Store
-        title = original_filename
-        count = store_chunks(chunks, embeddings, title)
-
-        return UploadResponse(
-            message=f"'{title}' processed successfully ({count} chunks).",
-            filename=title,
-            chunks_created=count,
-        )
-
-    finally:
-        # Clean up uploaded file
-        if tmp_path.exists():
-            tmp_path.unlink()
+    title, count = ingest_upload_file(file)
+    return UploadResponse(
+        message=f"'{title}' processed successfully ({count} chunks).",
+        filename=title,
+        chunks_created=count,
+    )
 
 
-@app.get("/api/documents")
+@app.get("/api/documents", tags=["Documents"])
 def get_documents():
     """List all uploaded documents with chunk counts."""
     docs = list_documents()
     return {"documents": docs}
 
 
-@app.delete("/api/documents/{title:path}")
+@app.delete("/api/documents/{title:path}", response_model=DeleteResponse, tags=["Documents"])
 def remove_document(title: str):
     """Delete a document and all its chunks."""
     count = delete_document(title)
@@ -296,7 +247,7 @@ def remove_document(title: str):
 # ── Stateless Chat Endpoint (legacy) ─────────────────────
 
 
-@app.post("/api/chat", response_model=ChatResponse)
+@app.post("/api/chat", response_model=ChatResponse, tags=["Chat"])
 def chat(request: ChatRequest):
     """
     Ask a question using document context only. If no chunks exist, abstain;
@@ -330,21 +281,21 @@ def chat(request: ChatRequest):
 # ── Chat Session Endpoints ───────────────────────────────
 
 
-@app.post("/api/chat/sessions")
+@app.post("/api/chat/sessions", tags=["Chat Sessions"])
 def api_create_session(body: SessionCreateRequest):
     """Create a new chat session."""
     session = create_session(title=body.title)
     return {"session": session}
 
 
-@app.get("/api/chat/sessions")
+@app.get("/api/chat/sessions", tags=["Chat Sessions"])
 def api_list_sessions():
     """List all chat sessions, newest first."""
     sessions = list_sessions()
     return {"sessions": sessions}
 
 
-@app.get("/api/chat/sessions/{session_id}")
+@app.get("/api/chat/sessions/{session_id}", tags=["Chat Sessions"])
 def api_get_session(session_id: int):
     """Get a single session by id."""
     session = get_session(session_id)
@@ -353,14 +304,14 @@ def api_get_session(session_id: int):
     return {"session": session}
 
 
-@app.get("/api/chat/sessions/{session_id}/messages")
+@app.get("/api/chat/sessions/{session_id}/messages", tags=["Chat Sessions"])
 def api_get_messages(session_id: int):
     """Get all messages for a session, oldest first."""
     msgs = get_messages(session_id)
     return {"messages": msgs}
 
 
-@app.post("/api/chat/sessions/{session_id}/messages")
+@app.post("/api/chat/sessions/{session_id}/messages", response_model=SessionMessageResponse, tags=["Chat Sessions"])
 def api_send_message(session_id: int, body: SessionMessageRequest):
     """
     Send a message in a session — performs RAG and saves both user message
@@ -429,7 +380,7 @@ def api_send_message(session_id: int, body: SessionMessageRequest):
     )
 
 
-@app.patch("/api/chat/sessions/{session_id}")
+@app.patch("/api/chat/sessions/{session_id}", tags=["Chat Sessions"])
 def api_update_session(session_id: int, body: SessionUpdateRequest):
     """Rename a chat session."""
     session = update_session_title(session_id, body.title)
@@ -438,7 +389,7 @@ def api_update_session(session_id: int, body: SessionUpdateRequest):
     return {"session": session}
 
 
-@app.delete("/api/chat/sessions/{session_id}")
+@app.delete("/api/chat/sessions/{session_id}", tags=["Chat Sessions"])
 def api_delete_session(session_id: int):
     """Delete a session and all its messages."""
     success = delete_session(session_id)

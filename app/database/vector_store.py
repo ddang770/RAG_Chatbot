@@ -86,3 +86,160 @@ def delete_document(title: str) -> int:
     with get_connection() as conn, conn.cursor() as cur:
         cur.execute("DELETE FROM documents WHERE title = %s", (title,))
         return cur.rowcount
+
+
+def document_exists(title: str) -> bool:
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM documents WHERE title = %s LIMIT 1", (title,))
+        return cur.fetchone() is not None
+
+
+def list_documents_admin(
+    search: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[dict[str, Any]], int]:
+    safe_limit = max(1, min(int(limit), 200))
+    safe_offset = max(0, int(offset))
+    search_term = (search or "").strip()
+
+    with get_connection() as conn, conn.cursor() as cur:
+        if search_term:
+            like_pattern = f"%{search_term}%"
+            cur.execute(
+                "SELECT COUNT(DISTINCT title) AS total FROM documents WHERE title ILIKE %s",
+                (like_pattern,),
+            )
+            total = int(cur.fetchone()["total"])
+            cur.execute(
+                """SELECT title,
+                          COUNT(*) AS chunk_count,
+                          COALESCE(SUM(LENGTH(content)), 0) AS total_characters,
+                          MAX(created_at) AS created_at
+                   FROM documents
+                   WHERE title ILIKE %s
+                   GROUP BY title
+                   ORDER BY MAX(created_at) DESC
+                   LIMIT %s OFFSET %s""",
+                (like_pattern, safe_limit, safe_offset),
+            )
+        else:
+            cur.execute("SELECT COUNT(DISTINCT title) AS total FROM documents")
+            total = int(cur.fetchone()["total"])
+            cur.execute(
+                """SELECT title,
+                          COUNT(*) AS chunk_count,
+                          COALESCE(SUM(LENGTH(content)), 0) AS total_characters,
+                          MAX(created_at) AS created_at
+                   FROM documents
+                   GROUP BY title
+                   ORDER BY MAX(created_at) DESC
+                   LIMIT %s OFFSET %s""",
+                (safe_limit, safe_offset),
+            )
+        return [dict(row) for row in cur.fetchall()], total
+
+
+def get_document_detail(title: str) -> dict[str, Any] | None:
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT title,
+                      COUNT(*) AS chunk_count,
+                      COALESCE(SUM(LENGTH(content)), 0) AS total_characters,
+                      MAX(created_at) AS created_at
+               FROM documents
+               WHERE title = %s
+               GROUP BY title""",
+            (title,),
+        )
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+
+def get_document_chunks(
+    title: str,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[dict[str, Any]], int]:
+    safe_limit = max(1, min(int(limit), 200))
+    safe_offset = max(0, int(offset))
+
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT COUNT(*) AS total FROM documents WHERE title = %s", (title,))
+        total = int(cur.fetchone()["total"])
+        cur.execute(
+            """SELECT id,
+                      chunk_index,
+                      content,
+                      LENGTH(content) AS char_count,
+                      created_at
+               FROM documents
+               WHERE title = %s
+               ORDER BY chunk_index ASC
+               LIMIT %s OFFSET %s""",
+            (title, safe_limit, safe_offset),
+        )
+        return [dict(row) for row in cur.fetchall()], total
+
+
+def rename_document(old_title: str, new_title: str) -> int:
+    clean_new = new_title.strip()
+    if not clean_new:
+        raise ValueError("New document title cannot be empty")
+    if old_title == clean_new:
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS total FROM documents WHERE title = %s", (old_title,))
+            return int(cur.fetchone()["total"])
+
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM documents WHERE title = %s LIMIT 1", (clean_new,))
+        if cur.fetchone() is not None:
+            raise FileExistsError(f"Document '{clean_new}' already exists")
+        cur.execute(
+            "UPDATE documents SET title = %s WHERE title = %s",
+            (clean_new, old_title),
+        )
+        return cur.rowcount
+
+
+def delete_documents_bulk(titles: list[str]) -> dict[str, Any]:
+    unique_titles = list(dict.fromkeys(t.strip() for t in titles if t and t.strip()))
+    if not unique_titles:
+        return {
+            "deleted_documents": [],
+            "not_found_documents": [],
+            "total_chunks_deleted": 0,
+        }
+
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM documents WHERE title = ANY(%s) RETURNING title",
+            (unique_titles,),
+        )
+        rows = cur.fetchall()
+        deleted_set = {row["title"] for row in rows}
+        deleted_docs = [t for t in unique_titles if t in deleted_set]
+        not_found_docs = [t for t in unique_titles if t not in deleted_set]
+        return {
+            "deleted_documents": deleted_docs,
+            "not_found_documents": not_found_docs,
+            "total_chunks_deleted": len(rows),
+        }
+
+
+def get_documents_stats() -> dict[str, Any]:
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """SELECT COUNT(DISTINCT title) AS total_documents,
+                      COUNT(*) AS total_chunks,
+                      COALESCE(SUM(LENGTH(content)), 0) AS total_characters,
+                      MAX(created_at) AS latest_upload_at
+               FROM documents"""
+        )
+        row = cur.fetchone()
+        return {
+            "total_documents": int(row["total_documents"]),
+            "total_chunks": int(row["total_chunks"]),
+            "total_characters": int(row["total_characters"]),
+            "latest_upload_at": row["latest_upload_at"],
+        }

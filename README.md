@@ -19,7 +19,7 @@
 
 **RAG Chatbot** is a web-based document question-answering application built with **Retrieval-Augmented Generation (RAG)**. Users can upload business documents and ask natural-language questions about their contents. Instead of relying on a language model's general knowledge, the application retrieves relevant passages from the uploaded documents and supplies those passages as the evidence for answer generation.
 
-The backend is built with **FastAPI**. Document text and embeddings are stored in **PostgreSQL with the pgvector extension**, while **OpenRouter** provides both embedding generation and chat completion. A lightweight browser-based interface, implemented with HTML, CSS, and vanilla JavaScript, provides document management and conversational chat.
+The backend is built with **FastAPI** as a standalone REST API server. Document text and embeddings are stored in **PostgreSQL with the pgvector extension**, while **OpenRouter** provides both embedding generation and chat completion. Interactive API testing is available out of the box via FastAPI's built-in Swagger UI (`/docs`) and ReDoc (`/redoc`).
 
 A key design goal is **grounded answering**: when the available document context does not contain enough evidence, the assistant is instructed to say that it cannot answer from the provided documents rather than inventing a response from general knowledge.
 
@@ -36,7 +36,7 @@ A key design goal is **grounded answering**: when the available document context
 - **Strict abstention behavior** — return a predefined response when no chunks are available; instruct the model to abstain when retrieved context does not support an answer.
 - **Source references** — include source labels in generated answers and return retrieved source information through the API.
 - **Persistent conversations** — create, list, rename, retrieve, and delete chat sessions, with messages stored in PostgreSQL.
-- **Browser-based interface** — manage uploaded documents and chat sessions without a separate frontend build process.
+- **Admin document management API** — upload single/batch documents, inspect chunks, search/paginate, rename, replace, bulk-delete, and view corpus statistics (with optional `X-Admin-Key` protection).
 - **Local-first data storage** — keep documents, vectors, and conversation history in a local PostgreSQL instance.
 - **Configurable OpenRouter integration** — choose chat and embedding models through environment variables, with request pacing and retry handling for transient API failures.
 
@@ -231,6 +231,8 @@ Additional settings and their defaults:
 | `CHUNK_SIZE` | `1000` | Maximum target chunk size in characters |
 | `CHUNK_OVERLAP` | `200` | Overlap between adjacent chunks in characters |
 | `TOP_K` | `5` | Number of chunks retrieved for a question |
+| `ADMIN_API_KEY` | *(empty)* | Optional API key (`X-Admin-Key` header) protecting `/api/admin/*` endpoints |
+| `CORS_ORIGINS` | local dev ports | Comma-separated frontend origins allowed by CORS |
 | `EMBEDDING_DIMENSION` | `2048` | Embedding size; must match the selected model and database schema |
 
 > **Security:** `.env` contains credentials. Never commit it, paste it into public issue trackers, or include it in screenshots. Use `.env.example` for safe configuration templates.
@@ -301,13 +303,12 @@ From the project root, start FastAPI:
 uvicorn app.main:app --reload
 ```
 
-Open the application in your browser:
+Open the API server in your browser:
 
-- **Web interface:** http://127.0.0.1:8000
-- **Interactive API documentation:** http://127.0.0.1:8000/docs
+- **API root info:** http://127.0.0.1:8000
+- **Interactive API documentation (Swagger UI):** http://127.0.0.1:8000/docs
+- **Alternative API documentation (ReDoc):** http://127.0.0.1:8000/redoc
 - **Health check:** http://127.0.0.1:8000/api/health
-
-The frontend is served directly by FastAPI.
 
 ## Using the Application
 
@@ -335,11 +336,23 @@ The backend exposes the following main endpoints:
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/` | Serve the web application |
+| `GET` | `/` | API metadata and docs links |
+| `GET` | `/docs` | FastAPI Swagger UI interactive API tester |
+| `GET` | `/redoc` | FastAPI ReDoc API documentation |
 | `GET` | `/api/health` | Check API availability |
 | `POST` | `/api/upload` | Upload and index a document |
 | `GET` | `/api/documents` | List indexed documents |
 | `DELETE` | `/api/documents/{title}` | Delete a document and its chunks |
+| `GET` | `/api/admin/documents/stats` | Get overall document & chunk statistics |
+| `GET` | `/api/admin/documents` | List documents with search & pagination |
+| `GET` | `/api/admin/documents/{title}` | Get single document metadata |
+| `GET` | `/api/admin/documents/{title}/chunks` | Inspect paginated chunks of a document |
+| `POST` | `/api/admin/documents/upload` | Admin upload single document (`overwrite` option) |
+| `POST` | `/api/admin/documents/upload-batch` | Admin batch upload multiple documents |
+| `PUT` | `/api/admin/documents/{title}` | Replace an existing document's file |
+| `PATCH` | `/api/admin/documents/{title}` | Rename a document |
+| `DELETE` | `/api/admin/documents/{title}` | Delete a single document |
+| `POST` | `/api/admin/documents/bulk-delete` | Bulk delete multiple documents |
 | `POST` | `/api/chat` | Send a stateless question |
 | `POST` | `/api/chat/sessions` | Create a chat session |
 | `GET` | `/api/chat/sessions` | List chat sessions |
