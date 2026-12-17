@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Security, UploadFile
-from fastapi.security import APIKeyHeader
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 
 from app import config
@@ -18,12 +18,25 @@ from app.database.vector_store import (
     rename_document,
 )
 from app.ingestion.service import ingest_upload_file, sanitize_filename
+from app.routers.admin_auth import bearer_scheme, verify_admin_token
 
 admin_key_header = APIKeyHeader(name="X-Admin-Key", auto_error=False)
 
 
-def verify_admin_key(api_key: str | None = Security(admin_key_header)) -> None:
-    """Enforce X-Admin-Key when ADMIN_API_KEY is configured in the environment."""
+def verify_admin_key(
+    api_key: str | None = Security(admin_key_header),
+    credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
+) -> None:
+    """
+    Authorize admin access via Bearer token (from /api/admin/auth/login) or X-Admin-Key.
+    If an invalid Bearer token is presented, always reject with 401.
+    If ADMIN_API_KEY is configured, require either a valid Bearer token or X-Admin-Key.
+    """
+    if credentials and credentials.scheme.lower() == "bearer":
+        if verify_admin_token(credentials.credentials):
+            return
+        raise HTTPException(status_code=401, detail="Invalid or expired admin token")
+
     expected = config.ADMIN_API_KEY
     if not expected:
         return

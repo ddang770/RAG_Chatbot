@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowRight,
   Calendar,
@@ -9,9 +9,11 @@ import {
   MessageSquare,
   Phone,
   Scissors,
+  ShieldCheck,
   Sparkles,
   Star,
 } from 'lucide-react';
+import AdminPage from './components/AdminPage';
 import ChatBubble from './components/ChatBubble';
 import {
   MASTER_BARBERS,
@@ -20,8 +22,23 @@ import {
 } from './data/barberData';
 
 export default function App() {
+  const [pathname, setPathname] = useState(() => window.location.pathname);
   const [chatOpen, setChatOpen] = useState(false);
   const [externalPrompt, setExternalPrompt] = useState('');
+
+  useEffect(() => {
+    const onPopState = () => setPathname(window.location.pathname);
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  function navigateTo(nextPath) {
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath);
+    }
+    setPathname(nextPath);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
 
   const [booking, setBooking] = useState({
     name: '',
@@ -42,6 +59,10 @@ export default function App() {
     e.preventDefault();
     if (!booking.name.trim() || !booking.phone.trim()) return;
     setBookingSubmitted(true);
+  }
+
+  if (pathname.startsWith('/admin')) {
+    return <AdminPage onNavigateHome={() => navigateTo('/')} />;
   }
 
   return (
@@ -471,6 +492,17 @@ export default function App() {
                 <MessageSquare size={15} />
                 <span>Chat với chuyên gia tóc</span>
               </button>
+              <a
+                href="/admin"
+                className="footer-admin-link"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigateTo('/admin');
+                }}
+              >
+                <ShieldCheck size={14} />
+                <span>Admin</span>
+              </a>
             </div>
           </div>
         </div>

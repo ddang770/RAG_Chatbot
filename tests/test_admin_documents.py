@@ -83,6 +83,48 @@ def test_admin_endpoints_enforce_api_key_when_configured(monkeypatch):
     assert ok.json()["total_documents"] == 2
 
 
+def test_admin_login_and_bearer_token_flow(monkeypatch):
+    monkeypatch.setattr(config, "ADMIN_USERNAME", "admin")
+    monkeypatch.setattr(config, "ADMIN_PASSWORD", "123456")
+    monkeypatch.setattr(config, "ADMIN_API_KEY", "required-when-no-bearer")
+    monkeypatch.setattr(
+        admin_documents,
+        "get_documents_stats",
+        lambda: {
+            "total_documents": 1,
+            "total_chunks": 5,
+            "total_characters": 1200,
+            "latest_upload_at": "2026-01-01T00:00:00Z",
+        },
+    )
+    test_client = TestClient(app)
+
+    # Wrong password -> 401
+    bad = test_client.post("/api/admin/auth/login", json={"username": "admin", "password": "wrong"})
+    assert bad.status_code == 401
+
+    # Valid default credentials -> 200 + token
+    login = test_client.post("/api/admin/auth/login", json={"username": "admin", "password": "123456"})
+    assert login.status_code == 200
+    token = login.json()["access_token"]
+    assert login.json()["username"] == "admin"
+
+    # /me requires valid token
+    assert test_client.get("/api/admin/auth/me").status_code == 401
+    me = test_client.get("/api/admin/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert me.status_code == 200
+    assert me.json() == {"username": "admin", "authenticated": True}
+
+    # Invalid bearer token on admin documents -> 401
+    bad_doc = test_client.get("/api/admin/documents/stats", headers={"Authorization": "Bearer invalid.token"})
+    assert bad_doc.status_code == 401
+
+    # Valid bearer token authorizes admin documents even when ADMIN_API_KEY is set
+    ok_doc = test_client.get("/api/admin/documents/stats", headers={"Authorization": f"Bearer {token}"})
+    assert ok_doc.status_code == 200
+    assert ok_doc.json()["total_chunks"] == 5
+
+
 # ── Admin Document Management Tests ──────────────────────
 
 

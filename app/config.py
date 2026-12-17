@@ -28,8 +28,14 @@ CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "200"))
 TOP_K = int(os.getenv("TOP_K", "5"))
 SIMILARITY_THRESHOLD = float(os.getenv("SIMILARITY_THRESHOLD", "0.5"))
 
-# Optional Admin API Key (sent via X-Admin-Key header). Leave empty to disable auth in local dev.
+# Optional Admin API Key (sent via X-Admin-Key header). Leave empty to disable key auth in local dev.
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "").strip()
+
+# Default Admin Portal credentials (override in .env for production).
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin").strip()
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "123456")
+ADMIN_TOKEN_SECRET = os.getenv("ADMIN_TOKEN_SECRET", "crown-barber-local-admin-secret")
+ADMIN_TOKEN_TTL_SECONDS = int(os.getenv("ADMIN_TOKEN_TTL_SECONDS", "86400"))
 
 # Comma-separated list of allowed CORS origins for external frontends.
 _DEFAULT_CORS_ORIGINS = ",".join(

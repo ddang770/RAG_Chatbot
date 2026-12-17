@@ -28,6 +28,7 @@ from app.database.vector_store import (
 )
 from app.ingestion.embedder import embed_batch
 from app.ingestion.service import ingest_upload_file
+from app.routers.admin_auth import router as admin_auth_router
 from app.routers.admin_documents import router as admin_documents_router
 
 app = FastAPI(
@@ -47,6 +48,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(admin_auth_router)
 app.include_router(admin_documents_router)
 
 
