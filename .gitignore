@@ -1,3 +1,6 @@
+data/
+scripts/generate_hair_dataset.py
+
 # Environment
 .env
 *.env.local

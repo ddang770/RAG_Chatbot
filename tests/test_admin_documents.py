@@ -34,6 +34,20 @@ def test_static_route_is_removed(client):
     assert resp.status_code == 404
 
 
+def test_cors_preflight_allows_any_localhost_port(client):
+    for path in ("/api/health", "/api/admin/auth/login"):
+        resp = client.options(
+            path,
+            headers={
+                "Origin": "http://localhost:5174",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type,authorization",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.headers.get("access-control-allow-origin") == "http://localhost:5174"
+
+
 def test_fastapi_default_docs_and_redoc_are_available(client):
     docs_resp = client.get("/docs")
     assert docs_resp.status_code == 200
