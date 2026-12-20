@@ -141,3 +141,15 @@ export function bulkDeleteAdminDocuments(titles) {
     body: JSON.stringify({ titles }),
   });
 }
+
+export function getAdminUsage({ days = 30, recentLimit = 20 } = {}) {
+  const params = new URLSearchParams({
+    days: String(days),
+    recent_limit: String(recentLimit),
+  });
+  return adminRequest(`/api/admin/usage?${params.toString()}`);
+}
+
+export function resetAdminUsage() {
+  return adminRequest('/api/admin/usage', { method: 'DELETE' });
+}

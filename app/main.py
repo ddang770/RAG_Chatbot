@@ -10,8 +10,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from app.chatbot.openrouter_client import ask_openrouter, ask_openrouter_with_history
-from app.config import CORS_ORIGINS, TOP_K
+from app.chatbot.openrouter_client import (
+    ask_openrouter,
+    ask_openrouter_detailed,
+    ask_openrouter_with_history,
+)
+from app.config import CORS_ORIGIN_REGEX, CORS_ORIGINS, TOP_K
 from app.database.chat_store import (
     add_message,
     create_session,
@@ -26,10 +30,14 @@ from app.database.vector_store import (
     list_documents,
     search_similar,
 )
-from app.ingestion.embedder import embed_batch
+from app.ingestion.embedder import embed_batch as _default_embed_batch
+from app.ingestion.embedder import embed_query
 from app.ingestion.service import ingest_upload_file
 from app.routers.admin_auth import router as admin_auth_router
 from app.routers.admin_documents import router as admin_documents_router
+from app.routers.admin_usage import router as admin_usage_router
+
+embed_batch = _default_embed_batch
 
 app = FastAPI(
     title="RAG Chatbot API",
@@ -39,10 +47,11 @@ app = FastAPI(
     redoc_url="/redoc",
 )
 
-# CORS — allow external frontends (configured via CORS_ORIGINS)
+# CORS — allow external frontends (configured via CORS_ORIGINS / CORS_ORIGIN_REGEX)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
+    allow_origin_regex=CORS_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -50,6 +59,7 @@ app.add_middleware(
 
 app.include_router(admin_auth_router)
 app.include_router(admin_documents_router)
+app.include_router(admin_usage_router)
 
 
 # ── Global Exception Handler ──────────────────────────────
@@ -77,6 +87,7 @@ class ChatRequest(BaseModel):
 class ChatResponse(BaseModel):
     answer: str
     sources: list[dict[str, Any]]
+    usage: dict[str, Any] | None = None
 
 
 class UploadResponse(BaseModel):
@@ -116,6 +127,7 @@ class SessionMessageResponse(BaseModel):
     content: str
     sources: list[dict[str, Any]]
     created_at: str | None = None
+    usage: dict[str, Any] | None = None
 
 
 # ── Response Formatting ──────────────────────────────────
@@ -136,6 +148,8 @@ def to_plain_text(answer: str) -> str:
     answer = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"\1", answer)
     answer = re.sub(r"(?<!_)_([^_\n]+)_(?!_)", r"\1", answer)
     answer = re.sub(r"`([^`]+)`", r"\1", answer)
+    answer = re.sub(r"\s*\[(?:Source|Nguồn)\s*\d+(?:\s*[,;\-–]\s*\d+)*\]", "", answer, flags=re.IGNORECASE)
+    answer = re.sub(r"[ \t]+([.,;:!?])", r"\1", answer)
     return re.sub(r"\n{3,}", "\n\n", answer).strip()
 
 
@@ -164,22 +178,32 @@ def resolve_document_references(
 NO_CONTEXT_ANSWER = "I don't have enough information to answer that from the provided document."
 
 
+def _embed_for_search(query: str) -> tuple[list[float], bool]:
+    """Use cached query embeddings in production while preserving test monkeypatching."""
+    if embed_batch is _default_embed_batch:
+        return embed_query(query)
+    return embed_batch([query])[0], False
+
+
 def _answer_with_fallback(
     query: str,
     results: list[dict[str, Any]],
     chat_history: list[dict[str, str]] | None = None,
-) -> tuple[str, list[dict[str, Any]]]:
-    """Generate a document-grounded answer; never switch to general chat."""
-    if chat_history:
-        answer = ask_openrouter_with_history(query, results, chat_history)
-    else:
-        answer = ask_openrouter(query, results)
+) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+    """Generate a document-grounded answer with optimized context and token tracking."""
+    operation = "chat_session" if chat_history is not None else "chat"
+    answer, kept_chunks, usage_meta = ask_openrouter_detailed(
+        query,
+        results,
+        chat_history=chat_history,
+        operation=operation,
+    )
     answer = to_plain_text(answer)
     sources = [
         {"id": r["id"], "content": r["content"], "similarity": r["similarity"]}
-        for r in results
+        for r in kept_chunks
     ]
-    return answer, sources
+    return answer, sources, usage_meta
 
 
 # ── Endpoints ────────────────────────────────────────────
@@ -258,23 +282,31 @@ def chat(request: ChatRequest):
 
     query = request.query.strip()
     filter_titles, retrieval_query = resolve_document_references(query, request.mentioned_docs)
+    query_vector, emb_cached = _embed_for_search(retrieval_query)
     results = search_similar(
-        embed_batch([retrieval_query])[0],
+        query_vector,
         top_k=request.top_k,
         filter_titles=filter_titles,
     )
 
     if not results:
         # Strict document QA: never use pretrained general knowledge as fallback.
-        return ChatResponse(answer=NO_CONTEXT_ANSWER, sources=[])
+        return ChatResponse(answer=NO_CONTEXT_ANSWER, sources=[], usage={"embedding_cached": emb_cached})
 
     # Similarity thresholds are model- and corpus-dependent. Keep retrieved
     # candidates and let the grounded prompt abstain if they lack evidence.
-    answer, sources = _answer_with_fallback(query, results)
+    ans_result = _answer_with_fallback(query, results)
+    if len(ans_result) == 3:
+        answer, sources, usage = ans_result
+        usage = {**usage, "embedding_cached": emb_cached}
+    else:
+        answer, sources = ans_result
+        usage = None
 
     return ChatResponse(
         answer=answer,
         sources=sources,
+        usage=usage,
     )
 
 
@@ -332,12 +364,14 @@ def api_send_message(session_id: int, body: SessionMessageRequest):
     add_message(session_id=session_id, role="user", content=query)
 
     # 2. Retrieve relevant chunks (RAG)
+    query_vector, emb_cached = _embed_for_search(retrieval_query)
     results = search_similar(
-        embed_batch([retrieval_query])[0],
+        query_vector,
         top_k=body.top_k,
         filter_titles=filter_titles,
     )
 
+    usage: dict[str, Any] | None = None
     if not results:
         # No retrieved document chunks: abstain rather than use general knowledge.
         answer = NO_CONTEXT_ANSWER
@@ -354,7 +388,12 @@ def api_send_message(session_id: int, body: SessionMessageRequest):
         # Always answer from retrieved document context, regardless of a
         # hard-coded similarity threshold. The system prompt enforces abstention
         # when the answer is not supported by that context.
-        answer, sources = _answer_with_fallback(query, results, chat_history)
+        ans_result = _answer_with_fallback(query, results, chat_history)
+        if len(ans_result) == 3:
+            answer, sources, usage = ans_result
+            usage = {**usage, "embedding_cached": emb_cached}
+        else:
+            answer, sources = ans_result
 
     # 4. Save the assistant response
     saved = add_message(
@@ -377,6 +416,7 @@ def api_send_message(session_id: int, body: SessionMessageRequest):
         content=answer,
         sources=sources,
         created_at=saved.get("created_at"),
+        usage=usage,
     )
 
 

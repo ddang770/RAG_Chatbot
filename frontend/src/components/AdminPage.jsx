@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowLeft,
   Check,
   Database,
@@ -19,6 +20,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import AdminUsageTab from './AdminUsageTab';
 import {
   adminLogin,
   adminLogout,
@@ -163,7 +165,8 @@ export default function AdminPage({ onNavigateHome }) {
   const [loginError, setLoginError] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
 
-  // Dashboard state
+  // Dashboard tab & state
+  const [activeTab, setActiveTab] = useState('documents'); // documents | usage
   const [stats, setStats] = useState({
     total_documents: 0,
     total_chunks: 0,
@@ -537,6 +540,45 @@ export default function AdminPage({ onNavigateHome }) {
       </header>
 
       <main className="container admin-main">
+        {/* Tab Switcher */}
+        <div className="admin-tabs">
+          <button
+            type="button"
+            className={`admin-tab-btn ${activeTab === 'documents' ? 'active' : ''}`}
+            onClick={() => setActiveTab('documents')}
+          >
+            <FileText size={16} />
+            <span>Quản lý tài liệu</span>
+          </button>
+          <button
+            type="button"
+            className={`admin-tab-btn ${activeTab === 'usage' ? 'active' : ''}`}
+            onClick={() => setActiveTab('usage')}
+          >
+            <Activity size={16} />
+            <span>Thống kê Token &amp; Tối ưu</span>
+          </button>
+        </div>
+
+        {/* Feedback Banner */}
+        {notice && (
+          <div className={`admin-alert ${notice.type}`}>
+            <span>{notice.text}</span>
+            <button
+              type="button"
+              className="admin-alert-close"
+              onClick={() => setNotice(null)}
+              aria-label="Đóng thông báo"
+            >
+              <X size={15} />
+            </button>
+          </div>
+        )}
+
+        {activeTab === 'usage' ? (
+          <AdminUsageTab onNotice={showNotice} />
+        ) : (
+          <>
         {/* KPI Stats */}
         <section className="admin-stats-grid">
           <div className="admin-stat-card">
@@ -579,21 +621,6 @@ export default function AdminPage({ onNavigateHome }) {
             </div>
           </div>
         </section>
-
-        {/* Feedback Banner */}
-        {notice && (
-          <div className={`admin-alert ${notice.type}`}>
-            <span>{notice.text}</span>
-            <button
-              type="button"
-              className="admin-alert-close"
-              onClick={() => setNotice(null)}
-              aria-label="Đóng thông báo"
-            >
-              <X size={15} />
-            </button>
-          </div>
-        )}
 
         {/* Drag & Drop Upload Area */}
         <section
@@ -856,6 +883,8 @@ export default function AdminPage({ onNavigateHome }) {
             </div>
           )}
         </section>
+          </>
+        )}
       </main>
 
       {inspectTitle && (

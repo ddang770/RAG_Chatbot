@@ -220,6 +220,7 @@ export default function ChatBubble({
           role: 'assistant',
           content: reply.content,
           sources: reply.sources || [],
+          usage: reply.usage || null,
         },
       ]);
     } catch (err) {
@@ -342,6 +343,19 @@ export default function ChatBubble({
                   }`}
                 >
                   <p className="chat-bubble-text">{msg.content}</p>
+                  {msg.role === 'assistant' && msg.usage && typeof msg.usage.total_tokens === 'number' && (
+                    <div className="chat-usage-pill">
+                      <span>{msg.usage.total_tokens.toLocaleString('vi-VN')} tokens</span>
+                      {msg.usage.tokens_saved > 0 && (
+                        <span className="chat-usage-saved">
+                          · tiết kiệm {msg.usage.tokens_saved.toLocaleString('vi-VN')}
+                        </span>
+                      )}
+                      {msg.usage.embedding_cached && (
+                        <span className="chat-usage-saved">· cache</span>
+                      )}
+                    </div>
+                  )}
                   {msg.role === 'assistant' && <SourceAccordion sources={msg.sources} />}
                 </div>
               </div>
